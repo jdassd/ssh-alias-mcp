@@ -1096,7 +1096,8 @@ class ConnectionPool:
         self._write_lock = threading.RLock()
         self._config_lock = threading.RLock()
         self._pool: Dict[str, SSHConnection] = {}
-        self._pool_revision = None
+        self._stale_keys = set()
+        self._global_signature = None
         self._revision = 0
         self._config_signature = None
         self._config_checked_until = 0.0
@@ -1143,8 +1144,8 @@ class ConnectionPool:
         files = sorted(SERVERS_DIR.glob("*.yml")) if SERVERS_DIR.exists() else []
         tracked = set(files) | self._config_dependencies | {CONFIG_PATH}
         signature = tuple(self._file_signature(p) for p in sorted(tracked))
-        self._config_checked_until = now + 0.25
         if signature == self._config_signature:
+            self._config_checked_until = now + 0.25
             return
 
         self._snapshot_read_signatures = {}
@@ -1193,7 +1194,22 @@ class ConnectionPool:
             except Exception as exc:
                 errors[name] = exc
 
+        global_signature = self._snapshot_read_signatures.get(CONFIG_PATH.resolve())
+        with self._lock:
+            if global_signature != self._global_signature:
+                self._stale_keys.update(self._pool)
+            else:
+                for key, conn in self._pool.items():
+                    names = (key, conn.jump_host) if conn.jump_host is not None else (key,)
+                    if any(
+                        name not in configs
+                        or name not in self._configs
+                        or self._configs[name] != configs[name]
+                        for name in names
+                    ):
+                        self._stale_keys.add(key)
         self._configs, self._raw_configs, self._config_errors = configs, raw_configs, errors
+        self._global_signature = global_signature
         self._config_dependencies = dependencies
         tracked = set(files) | dependencies | {CONFIG_PATH}
         self._config_signature = tuple(
@@ -1205,6 +1221,7 @@ class ConnectionPool:
         valid_paths = {p.resolve() for p in tracked}
         self._yaml_cache = {p: v for p, v in self._yaml_cache.items() if p in valid_paths}
         self._revision += 1
+        self._config_checked_until = time.monotonic() + 0.25
 
     def config_revision(self):
         with self._config_lock:
@@ -1264,7 +1281,6 @@ class ConnectionPool:
         try:
             with self._config_lock:
                 data = self._load_config(key)
-                revision = self._revision
                 self._validate_server_config(data)
                 cfg = dict(data["server"])
                 if "proxy" not in cfg and "proxy" in data:
@@ -1273,10 +1289,12 @@ class ConnectionPool:
                 if jump_host:
                     cfg["jump_host"] = jump_host
                 with self._lock:
-                    if self._pool_revision != revision:
-                        retired = list(self._pool.values())
-                        self._pool.clear()
-                        self._pool_revision = revision
+                    if self._stale_keys:
+                        for stale_key in self._stale_keys:
+                            old = self._pool.pop(stale_key, None)
+                            if old is not None:
+                                retired.append(old)
+                        self._stale_keys.clear()
                     conn = self._pool.get(key)
                     if conn is None:
                         if len(self._pool) >= self.max_connections:
@@ -1539,14 +1557,16 @@ class ConnectionPool:
                 temp_path.unlink()
 
     def _discard(self, key: str):
-        # Inherited settings and shared jump hosts can affect any cached connection.
         with self._config_lock:
             self._config_checked_until = 0.0
             self._config_signature = None
         with self._lock:
-            connections = list(self._pool.values())
-            self._pool.clear()
-            self._pool_revision = None
+            keys = [
+                name for name, conn in self._pool.items()
+                if name == key or (conn.jump_host is not None and conn.jump_host == key)
+            ]
+            connections = [self._pool.pop(name) for name in keys]
+            self._stale_keys.difference_update(keys)
         for conn in connections:
             conn.close()
 
@@ -1556,6 +1576,7 @@ class ConnectionPool:
         with self._lock:
             connections = list(self._pool.values())
             self._pool.clear()
+            self._stale_keys.clear()
         for conn in connections:
             conn.close()
         if self._reaper_thread is not None and self._reaper_thread is not threading.current_thread():
